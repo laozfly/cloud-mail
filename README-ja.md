@@ -15,7 +15,7 @@
     </p>
     <p align="center">
         <a href="https://skymail.ink">デモサイト</a> · <a href="https://docs.skymail.ink/en/">デプロイガイド</a> ·
-        <a href="/README.md">简体中文</a> | <a href="/README-en.md">English</a> | 日本語
+        <a href="README.md">English</a> | <a href="README-zh.md">简体中文</a> | 日本語
     </p>
     <p align="center">
         <a href="https://trendshift.io/repositories/20459" target="_blank" >
@@ -34,24 +34,6 @@
 | ![](/doc/demo/en/demo.jpg)  | ![](/doc/demo/en/demo1.jpg) |
 |-----------------------------|-----------------------------|
 | ![](/doc/demo/en/demo2.jpg) | ![](/doc/demo/en/demo3.jpg) |
-
-## おすすめのプロジェクト
-
-<table>
-  <tr>
-    <td valign="middle">
-      <a href="https://github.com/pixtalelab/pixtale">
-        <img width="30" src="https://img.022335.xyz/logo.png" alt="Pixtale" align="middle">
-      </a>
-    </td>
-    <td valign="middle">
-      <a href="https://github.com/pixtalelab/pixtale">Pixtale</a>
-    </td>
-    <td valign="middle">
-      セルフホスト型のクラウドストレージ写真アルバムアプリ
-    </td>
-  </tr>
-</table>
 
 ## 機能
 
