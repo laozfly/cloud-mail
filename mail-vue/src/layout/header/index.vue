@@ -2,7 +2,7 @@
   <div class="header">
     <div class="header-btn">
       <hanburger @click="changeAside"></hanburger>
-      <span class="breadcrumb-item">{{ $t(route.meta.title) }}</span>
+      <span class="breadcrumb-item">{{ currentFolder?.name || $t(route.meta.title) }}</span>
     </div>
     <div v-perm="'email:send'" class="writer-box">
       <el-button
@@ -114,6 +114,7 @@ import {setExtend} from "@/utils/day.js"
 import emailSearch from '@/components/email-search/index.vue'
 import allEmailSearch from '@/components/all-email-search/index.vue'
 import {useEmailStore} from '@/store/email.js'
+import {useCurrentFolder} from '@/composables/useCurrentFolder.js'
 import {useSendStore} from '@/store/send.js'
 
 const {t} = useI18n();
@@ -123,6 +124,7 @@ const userStore = useUserStore();
 const uiStore = useUiStore();
 const emailStore = useEmailStore()
 const sendStore = useSendStore()
+const currentFolder = useCurrentFolder()
 const logoutLoading = ref(false)
 const userDropdownRef = ref(null)
 const userCardVisible = ref(false)
