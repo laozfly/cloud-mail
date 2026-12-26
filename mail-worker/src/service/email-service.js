@@ -29,6 +29,12 @@ import verifyUtils from '../utils/verify-utils';
 import { notifyMailWsFromContext } from '../websocket/notify';
 import proxyService from './proxy-service';
 
+// 把当前用户和预期的原状态一起写入更新条件，避免重复请求覆盖已完成的操作。
+function userMailFilter(userId, emailIds, state) {
+	const ids = String(emailIds).split(',').map(Number).filter(Number.isSafeInteger);
+	return and(eq(email.userId, userId), eq(email.isDel, state), inArray(email.emailId, ids));
+}
+
 const emailService = {
 
 	async list(c, params, userId) {
@@ -47,6 +53,10 @@ const emailService = {
 			endDate,
 		} = params;
 
+		const trash = params.folder === 'trash';
+		const folderId = Number(params.folderId ?? 0);
+		if (!Number.isSafeInteger(folderId) || folderId < 0) throw new BizError(t('folderInvalid'));
+		const defaultMailbox = !trash && !folderId;
 		size = Number(size);
 		type = Number(type);
 		emailId = Number(emailId) || 0;
@@ -59,11 +69,11 @@ const emailService = {
 			type = 0;
 		}
 
-		if (isNaN(accountId)) {
+		if (defaultMailbox && isNaN(accountId)) {
 			throw new BizError(t('emptyAccountId'));
 		}
 
-		if (isNaN(size)) {
+		if (isNaN(size) || (trash && size < 1)) {
 			size = 10;
 		}
 
@@ -77,59 +87,43 @@ const emailService = {
 			size = 50;
 		}
 
-		if (isNaN(allReceive)) {
+		if (defaultMailbox && isNaN(allReceive)) {
 			let accountRow = await accountService.selectById(c, accountId);
 			allReceive = accountRow.allReceive;
 		}
 
+		// 列表和总数共用筛选条件，翻页游标仅限制当前页。
 		const filters = this.emailListFilters({
-			userId,
-			accountId,
-			type,
-			allReceive,
-			emailId,
-			timeSort,
-			text,
-			searchType,
-			startDate,
-			endDate,
+			userId, accountId, type, allReceive, trash, folderId, text, searchType, startDate, endDate
 		});
-		const countFilters = this.emailListFilters({
-			userId,
-			accountId,
-			type,
-			allReceive,
-			withCursor: false,
-			text,
-			searchType,
-			startDate,
-			endDate,
-		});
+		// 回收站按创建时间倒序翻页，同一秒创建的邮件用 ID 区分。
+		let cursor;
+		if (trash && emailId && params.createTime) {
+			cursor = sql`(${email.createTime}, ${email.emailId}) < (${params.createTime}, ${emailId})`;
+		} else if (!trash && emailId) {
+			cursor = timeSort ? gt(email.emailId, emailId) : lt(email.emailId, emailId);
+		}
 		const columns = full ? emailListColumns : emailBriefColumns;
 
+		// 回收站按当前页的邮件逐条查星标，避免关联星标表改变创建时间索引的扫描顺序。
+		const starFilter = and(eq(star.emailId, email.emailId), eq(star.userId, userId));
+		const starId = trash
+			? sql`(select ${star.starId} from ${star} where ${starFilter} limit 1)`
+			: star.starId;
 		const query = orm(c)
 			.select({
 				...columns,
-				starId: star.starId
+				starId
 			})
 			.from(email)
-			.leftJoin(
-				star,
-				and(
-					eq(star.emailId, email.emailId),
-					eq(star.userId, userId)
-				)
-			)
-			.innerJoin(
-				account,
-				eq(account.accountId, email.accountId)
-			)
-			.where(and(...filters));
+			.innerJoin(account, eq(account.accountId, email.accountId))
+			.where(and(...filters, cursor));
 
-		if (timeSort) {
-			query.orderBy(asc(email.emailId));
+		if (trash) {
+			query.orderBy(desc(email.createTime), desc(email.emailId));
 		} else {
-			query.orderBy(desc(email.emailId));
+			query.leftJoin(star, starFilter);
+			query.orderBy(timeSort ? asc(email.emailId) : desc(email.emailId));
 		}
 
 		const listQuery = query.limit(size).all();
@@ -139,10 +133,11 @@ const emailService = {
 				account,
 				eq(account.accountId, email.accountId)
 			)
-			.where(and(...countFilters))
+			.where(and(...filters))
 			.get();
 
-		const latestEmailQuery = orm(c).select({
+		// 只有默认收发件箱需要增量收信的最新邮件 ID。
+		const latestEmailQuery = !defaultMailbox ? undefined : orm(c).select({
 			emailId: email.emailId,
 			accountId: email.accountId,
 			userId: email.userId,
@@ -150,6 +145,7 @@ const emailService = {
 			and(
 				eq(email.userId, userId),
 				eq(email.type, type),
+				eq(email.folderId, 0),
 				eq(email.isDel, isDel.NORMAL),
 				allReceive ? undefined : eq(email.accountId, accountId)
 			))
@@ -167,6 +163,8 @@ const emailService = {
 		} else {
 			this.applyListText(list);
 		}
+
+		if (!defaultMailbox) return { list, total: totalRow.total };
 
 		if (!latestEmail) {
 			latestEmail = {
@@ -218,9 +216,8 @@ const emailService = {
 		accountId,
 		type,
 		allReceive,
-		emailId,
-		timeSort,
-		withCursor = true,
+		trash,
+		folderId,
 		text,
 		searchType,
 		startDate,
@@ -228,15 +225,15 @@ const emailService = {
 	}) {
 		const conditions = [
 			eq(email.userId, userId),
-			eq(email.type, type),
-			eq(email.isDel, isDel.NORMAL),
+			eq(email.isDel, trash ? emailConst.TRASH : isDel.NORMAL),
 			eq(account.isDel, isDel.NORMAL),
 		];
-		if (!allReceive) {
-			conditions.push(eq(email.accountId, accountId));
-		}
-		if (withCursor && emailId) {
-			conditions.push(timeSort ? gt(email.emailId, emailId) : lt(email.emailId, emailId));
+		// 自定义文件夹跨邮箱收纳收发件，显式匹配部分索引的条件。回收站包含所有文件夹。
+		if (!trash && folderId) {
+			conditions.push(eq(email.folderId, folderId), sql`${email.folderId} > 0`);
+		} else if (!trash) {
+			conditions.push(eq(email.folderId, 0), eq(email.type, type));
+			if (!allReceive) conditions.push(eq(email.accountId, accountId));
 		}
 
 		if (text?.trim() && searchType) {
@@ -345,27 +342,30 @@ const emailService = {
 		return conditions;
 	},
 
-	async delete(c, params, userId) {
-		const { emailIds } = params;
-		const emailIdList = emailIds.split(',').map(Number);
+	// 首次删除仅将正常邮件移入回收站（0 → 2）。重复删除不会重置移入时间。
+	async delete(c, { emailIds }, userId) {
+		await orm(c).update(email).set({ isDel: emailConst.TRASH, trashTime: sql`CURRENT_TIMESTAMP` })
+			.where(userMailFilter(userId, emailIds, isDel.NORMAL)).run();
+	},
+
+	// 恢复时清空移入时间，原 accountId 和 type 决定邮件回到哪个邮箱的收件箱或已发送。
+	async restore(c, { emailIds }, userId) {
+		await orm(c).update(email).set({ isDel: isDel.NORMAL, trashTime: null })
+			.where(userMailFilter(userId, emailIds, emailConst.TRASH)).run();
+	},
+
+	// 从回收站删除时才应用同步删除设置。关闭时标记为逻辑删除（2 → 1），开启时物理删除。
+	async trashDelete(c, { emailIds }, userId) {
 		const { syncDelete } = await settingService.query(c);
-
-		if (syncDelete === settingConst.syncDelete.OPEN) {
-			const owned = await orm(c).select({ emailId: email.emailId }).from(email)
-				.where(and(eq(email.userId, userId), inArray(email.emailId, emailIdList)))
-				.all();
-			const ownedIds = owned.map(row => row.emailId);
-			if (ownedIds.length) {
-				await this.physicsDelete(c, { emailIds: ownedIds.join(',') });
-			}
-			return;
+		const filter = userMailFilter(userId, emailIds, emailConst.TRASH);
+		// 原子地移出回收站，只处理本次成功更新的邮件，避免误删并发恢复的邮件。
+		const deleted = await orm(c).update(email)
+			.set({ isDel: isDel.DELETE, trashTime: null })
+			.where(filter)
+			.returning({ emailId: email.emailId }).all();
+		if (syncDelete === settingConst.syncDelete.OPEN && deleted.length) {
+			await this.physicsDelete(c, { emailIds: deleted.map(row => row.emailId).join(',') });
 		}
-
-		await orm(c).update(email).set({ isDel: isDel.DELETE }).where(
-			and(
-				eq(email.userId, userId),
-				inArray(email.emailId, emailIdList)))
-			.run();
 	},
 
 	receive(c, params, cidAttList, r2domain) {
@@ -1215,6 +1215,7 @@ const emailService = {
 			.where(
 				and(
 					gt(email.emailId, emailId),
+					eq(email.folderId, 0),
 					eq(email.userId, userId),
 					eq(email.isDel, isDel.NORMAL),
 					eq(account.isDel, isDel.NORMAL),
@@ -1252,6 +1253,7 @@ const emailService = {
 		}).where(eq(email.resendEmailId, resendEmailId)).returning().get();
 	},
 
+	// 用户管理页的正常邮件数包含回收站邮件，与分析页的统计口径一致。
 	async selectUserEmailCountList(c, userIds, type, del = isDel.NORMAL) {
 		const result = await orm(c)
 			.select({
@@ -1262,7 +1264,7 @@ const emailService = {
 			.where(and(
 				inArray(email.userId, userIds),
 				eq(email.type, type),
-				eq(email.isDel, del),
+				del === isDel.NORMAL ? inArray(email.isDel, [isDel.NORMAL, emailConst.TRASH]) : eq(email.isDel, del),
 				ne(email.status, emailConst.status.SAVING),
 			))
 			.groupBy(email.userId);
@@ -1390,8 +1392,10 @@ const emailService = {
 
 	},
 
+	// 管理员恢复账号数据时只恢复逻辑删除的邮件，用户移入回收站的邮件仍由用户处理。
 	async restoreByUserId(c, userId) {
-		await orm(c).update(email).set({ isDel: isDel.NORMAL }).where(eq(email.userId, userId)).run();
+		await orm(c).update(email).set({ isDel: isDel.NORMAL })
+			.where(and(eq(email.userId, userId), eq(email.isDel, isDel.DELETE))).run();
 	},
 
 	async completeReceive(c, status, emailId) {
@@ -1443,7 +1447,8 @@ const emailService = {
 		const batchSize = 95;
 
 		while (true) {
-			const conditions = [lt(email.createTime, cutoff)];
+			// 按创建时间清理会误删刚移入回收站的旧邮件，因此跳过回收站。
+			const conditions = [lt(email.createTime, cutoff), ne(email.isDel, emailConst.TRASH)];
 			if (excludeUserIds.length) {
 				conditions.push(notInArray(email.userId, excludeUserIds));
 			}

@@ -9,6 +9,12 @@
       </span>
       <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
       <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
+      <folder-menu v-if="canMove" :folders="emailStore.folders" :current-id="email.folderId"
+                   :moving="moving" @move="handleMove" />
+      <el-button v-if="emailStore.contentData.delType === 'trash'" v-perm="'email:delete'" link
+                 :aria-label="t('restore')" @click="handleRestore">
+        <Icon icon="carbon:reset-alt" width="20" height="20" />
+      </el-button>
     </div>
     <div></div>
     <el-scrollbar class="scrollbar">
@@ -84,9 +90,10 @@
 <script setup>
 import ShadowHtml from '@/components/shadow-html/index.vue'
 import {computed, reactive, ref, watch, onMounted, onUnmounted, nextTick} from "vue";
-import {useRouter} from 'vue-router'
-import {ElMessage, ElMessageBox} from 'element-plus'
-import {emailDelete, emailRead} from "@/request/email.js";
+import {useRoute, useRouter} from 'vue-router'
+import FolderMenu from '@/components/email-scroll/folder-menu.vue'
+import {useMailActions} from '@/composables/useMailActions.js'
+import {emailDelete, emailRead, trashDelete} from "@/request/email.js";
 import {Icon} from "@iconify/vue";
 import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
@@ -107,6 +114,7 @@ const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
 const router = useRouter()
+const route = useRoute()
 const sendNameRef = ref(null)
 const senderWrapped = ref(false)
 let senderResizeObserver = null
@@ -177,11 +185,7 @@ function tryMarkRead() {
 
   readRequesting = true
   const emailId = current.emailId
-  current.unread = EmailUnreadEnum.READ
-  if (emailStore.detailMap[emailId]) {
-    emailStore.detailMap[emailId].unread = EmailUnreadEnum.READ
-  }
-  emailStore.markListRead(emailId)
+  emailStore.updateCachedEmail(emailId, {unread: EmailUnreadEnum.READ})
   emailRead([emailId]).finally(() => {
     readRequesting = false
   })
@@ -263,65 +267,60 @@ function formateReceive(recipient) {
   return recipient.map(item => item.address).join(', ')
 }
 
-function changeStar() {
-  if (email.value.isStar) {
-    email.value.isStar = 0;
-    starCancel(email.value.emailId).then(() => {
-      email.value.isStar = 0;
-      emailStore.cancelStarEmailId = email.value.emailId
-      setTimeout(() => emailStore.cancelStarEmailId = 0)
-      emailStore.starScroll?.deleteEmail([email.value.emailId])
-    }).catch((e) => {
-      console.error(e)
-      email.value.isStar = 1;
-    })
-  } else {
-    email.value.isStar = 1;
-    starAdd(email.value.emailId).then(() => {
-      email.value.isStar = 1;
-      emailStore.addStarEmailId = email.value.emailId
-      setTimeout(() => emailStore.addStarEmailId = 0)
-      emailStore.starScroll?.addItem(email.value)
-    }).catch((e) => {
-      console.error(e)
-      email.value.isStar = 0;
-    })
+async function changeStar() {
+  const item = email.value
+  const id = item.emailId
+  const inTrash = emailStore.contentData.delType === 'trash'
+  const next = item.isStar ? 0 : 1
+  item.isStar = next
+  try {
+    await (next ? starAdd(id) : starCancel(id))
+  } catch (error) {
+    item.isStar = 1 - next
+    console.error(error)
+    return
   }
+  emailStore.updateCachedEmail(id, {isStar: next})
+  // 回收站的邮件在恢复后才进入星标列表。
+  if (inTrash) return
+  if (next) emailStore.starScroll?.addItem(item)
+  else emailStore.starScroll?.deleteEmail([id])
 }
 
 const handleBack = () => {
   router.back()
 }
 
-const handleDelete = () => {
-  ElMessageBox.confirm(t('delEmailConfirm'), {
-    confirmButtonText: t('confirm'),
-    cancelButtonText: t('cancel'),
-    type: 'warning'
-  }).then(() => {
-    if (emailStore.contentData.delType === 'logic') {
-      emailDelete(email.value.emailId).then(() => {
-        ElMessage({
-          message: t('delSuccessMsg'),
-          type: 'success',
-          plain: true,
-        })
-        emailStore.deleteIds = [email.value.emailId]
-      })
-    } else  {
+const {changeMail, restoreMail, moveMessages, moving} = useMailActions()
+const canMove = computed(() => email.value.emailId && emailStore.folders.length > 0
+    && ['inbox', 'sent', 'folder', 'starred'].includes(route.params.mailbox))
 
-      allEmailDelete(email.value.emailId).then(() => {
-        ElMessage({
-          message: t('delSuccessMsg'),
-          type: 'success',
-          plain: true,
-        })
-        emailStore.deleteIds = [email.value.emailId]
-      })
-    }
-
+async function handleMove(folderId) {
+  const id = email.value.emailId
+  const source = route.fullPath
+  if (await moveMessages(folderId, [id]) && route.fullPath === source && email.value.emailId === id) {
     router.back()
-  })
+  }
+}
+
+// 恢复成功后返回回收站列表，列表通过 mailChange 移除已恢复的邮件。
+async function handleRestore() {
+  if (await restoreMail([email.value.emailId])) router.back()
+}
+
+// 同一封邮件可以从不同列表打开。根据来源选择删除接口和确认流程。
+async function handleDelete() {
+  const ids = [email.value.emailId]
+  const type = emailStore.contentData.delType
+  let success
+  if (type === 'physics') {
+    success = await changeMail('physics', ids, allEmailDelete, 'delEmailConfirm')
+  } else if (type === 'trash') {
+    success = await changeMail('trashDelete', ids, trashDelete, 'trashDeleteConfirm')
+  } else {
+    success = await changeMail('move', ids, emailDelete)
+  }
+  if (success) router.back()
 }
 </script>
 <style scoped lang="scss">
